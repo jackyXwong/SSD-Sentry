@@ -89,6 +89,27 @@ Homebrew is the supported installation path for normal users.
 sudo ./ssd-sentry-setup.sh
 ```
 
+## Upgrade
+
+### Homebrew
+
+```bash
+brew update
+brew upgrade jackyxwong/ssd-sentry/ssd-sentry
+sudo "$(brew --prefix)/bin/ssd-sentry-setup"
+```
+
+If Homebrew reports that the third-party tap is untrusted, run `brew trust jackyxwong/ssd-sentry` once before upgrading.
+
+### Source checkout
+
+```bash
+git pull
+sudo ./ssd-sentry-setup.sh
+```
+
+Re-running `ssd-sentry-setup` overwrites the installed daemon and CLI scripts, restarts the `launchd` service, and leaves your existing `/usr/local/ssd-sentry/config.json` and `/var/db/ssd-sentry/state.json` intact. Run `ssd-sentry status` afterward to confirm the updated version is active.
+
 ## Quick start
 
 Validate first, enforce second.
