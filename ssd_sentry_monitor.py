@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 STATUS_SOCKET_PATH = os.environ.get(
     "SSDP_STATUS_SOCKET_PATH",
     "/var/run/ssd-sentry/status.sock"
@@ -42,7 +42,7 @@ DEFAULT_CONFIG = {
     "daily": {
         "yellow_gb": 200,
         "red_gb": 300,
-        "action_min_rate_mb_s": 10,
+        "action_min_rate_mb_s": 5,
         "action_min_process_gb": 100,
         "action_min_share": 0.25
     },
@@ -63,24 +63,26 @@ DEFAULT_CONFIG = {
         ]
     },
     "yellow": {
-        "disk_write_mb_s": 150,
-        "duration_seconds": 30,
-        "cumulative_gb": 20,
-        "swap_gb": 5
+        "disk_write_mb_s": 250,
+        "duration_seconds": 60,
+        "cumulative_gb": 25,
+        "swap_gb": 70
     },
     "red": {
-        "disk_write_mb_s": 150,
-        "duration_seconds": 60,
-        "cumulative_gb": 40,
-        "swap_gb": 10
+        "disk_write_mb_s": 300,
+        "duration_seconds": 120,
+        "cumulative_gb": 45,
+        "swap_gb": 100,
+        "action_min_writer_rate_mb_s": 20,
+        "action_min_writer_share": 0.1
     },
-    "dangerous_kill_on_yellow": True,
-    "dangerous_min_rate_mb_s": 150,
-    "dangerous_min_duration_seconds": 30,
+    "dangerous_kill_on_yellow": False,
+    "dangerous_min_rate_mb_s": 300,
+    "dangerous_min_duration_seconds": 120,
     "use_process_write_rate_fallback": True,
     "post_kill_restart_seconds": 300,
     "restart_cooldown_seconds": 3600,
-    "enable_authrestart": True,
+    "enable_authrestart": False,
     "enable_safe_kill": True,
     "kill_timeout_seconds": 10,
     "log_file": "/var/log/ssd-sentry/ssd_sentry_monitor.log",
@@ -172,7 +174,7 @@ class SSDProtector:
         self.proc_last_stats = self.state.get("proc_last_stats", {})
         self.proc_daily_totals = self.state.get("proc_daily_totals", {})
         self.kill_history = self.state.get("kill_history", {})
-        self.pid_day_key = None
+        self.pid_day_key = self.state.get("daily_day_key")
         self.proc_lib = load_libproc(self.logger)
         self.reload_requested = False
         self.last_summary_log_at = 0.0
@@ -218,7 +220,10 @@ class SSDProtector:
 
             self.state["last_alert"] = alert
             self.update_live_snapshot(sample, alert)
-            save_state(self.state_path, self.state)
+            try:
+                save_state(self.state_path, self.state)
+            except OSError as exc:
+                self.logger.error("failed to save state path=%s: %s", self.state_path, exc)
             self.last_alert = alert
 
             if self.once:
@@ -323,7 +328,7 @@ class SSDProtector:
                 "total_written_gb": sample["total_written_bytes"] / (1024 * 1024 * 1024),
                 "triggers": triggers,
                 "version": __version__,
-                "actionable_red": sample.get("actionable_red", False),
+                "actionable_red": self.is_enforcement_actionable(sample),
                 "cumulative_120_gb": sample.get("cumulative_120_gb", 0.0),
                 "cumulative_60_gb": sample.get("cumulative_60_gb", 0.0),
                 "daily_red_hit": sample.get("daily_red_hit", False),
@@ -394,8 +399,23 @@ class SSDProtector:
         time.sleep(probe_seconds)
         return True
 
+    def is_enforcement_actionable(self, sample):
+        if not sample.get("actionable_red", False):
+            return False
+        daily_only_red = (
+            sample.get("daily_red_live", False)
+            and not sample.get("rate_red_live", False)
+            and not sample.get("swap_red_live", False)
+        )
+        if not daily_only_red:
+            return True
+        if self.state.get("red_initial_writer_killed", False):
+            return True
+        metrics = sample.get("process_metrics") or []
+        return select_daily_culprit_process(metrics, sample, self.config) is not None
+
     def sync_red_state(self, alert, sample):
-        if alert == "RED" and sample.get("actionable_red", False):
+        if alert == "RED" and self.is_enforcement_actionable(sample):
             if self.state.get("red_since") is None:
                 self.state["red_since"] = sample["timestamp"]
             return
@@ -523,6 +543,8 @@ class SSDProtector:
                 last_bytes = None
                 last_time = None
                 self.history.clear()
+                self.state.pop("rate_high_since", None)
+                self.state.pop("red_rate_high_since", None)
 
         if last_bytes is None or last_time is None:
             delta_bytes = 0
@@ -549,17 +571,6 @@ class SSDProtector:
         effective_rate_mb_s = rate_mb_s
         if self.config.get("use_process_write_rate_fallback", True):
             effective_rate_mb_s = max(rate_mb_s, process_rate_mb_s)
-        daily_config = self.config.get("daily", {})
-        daily_yellow_gb = float(daily_config.get("yellow_gb", 200))
-        daily_red_gb = float(daily_config.get("red_gb", 300))
-        daily_action_min_rate_mb_s = float(daily_config.get("action_min_rate_mb_s", 10))
-        daily_yellow_hit = daily_written_gb >= daily_yellow_gb
-        daily_red_hit = daily_written_gb >= daily_red_gb
-        rate_red_live = effective_rate_mb_s >= self.config["red"]["disk_write_mb_s"]
-        swap_red_live = swap_gb >= self.config["red"]["swap_gb"]
-        daily_red_live = daily_red_hit and effective_rate_mb_s >= daily_action_min_rate_mb_s
-        actionable_red = rate_red_live or swap_red_live or daily_red_live
-
         rate_high_since = self.state.get("rate_high_since")
         if effective_rate_mb_s >= self.config["yellow"]["disk_write_mb_s"]:
             if rate_high_since is None:
@@ -567,6 +578,37 @@ class SSDProtector:
         else:
             rate_high_since = None
         self.state["rate_high_since"] = rate_high_since
+
+        red_rate_high_since = self.state.get("red_rate_high_since")
+        if effective_rate_mb_s >= self.config["red"]["disk_write_mb_s"]:
+            if red_rate_high_since is None:
+                red_rate_high_since = now
+        else:
+            red_rate_high_since = None
+        self.state["red_rate_high_since"] = red_rate_high_since
+
+        red_rate_high_duration = 0.0
+        if red_rate_high_since is not None:
+            red_rate_high_duration = max(0.0, now - red_rate_high_since)
+
+        daily_config = self.config.get("daily", {})
+        daily_yellow_gb = float(daily_config.get("yellow_gb", 200))
+        daily_red_gb = float(daily_config.get("red_gb", 300))
+        daily_action_min_rate_mb_s = float(daily_config.get("action_min_rate_mb_s", 5))
+        daily_yellow_hit = daily_written_gb >= daily_yellow_gb
+        daily_red_hit = daily_written_gb >= daily_red_gb
+        rate_red_sustained = (
+            effective_rate_mb_s >= self.config["red"]["disk_write_mb_s"]
+            and red_rate_high_duration >= self.config["red"]["duration_seconds"]
+        )
+        cumulative_red_live = (
+            cumulative_120_gb >= self.config["red"]["cumulative_gb"]
+            and effective_rate_mb_s >= self.config["red"]["disk_write_mb_s"]
+        )
+        rate_red_live = rate_red_sustained or cumulative_red_live
+        swap_red_live = swap_gb >= self.config["red"]["swap_gb"]
+        daily_red_live = daily_red_hit and effective_rate_mb_s >= daily_action_min_rate_mb_s
+        actionable_red = rate_red_live or swap_red_live or daily_red_live
 
         return {
             "timestamp": now,
@@ -581,6 +623,8 @@ class SSDProtector:
             "daily_written_gb": daily_written_gb,
             "swap_gb": swap_gb,
             "rate_high_since": rate_high_since,
+            "red_rate_high_since": red_rate_high_since,
+            "red_rate_high_duration": red_rate_high_duration,
             "total_written_bytes": total_bytes,
             "last_total_written_bytes": last_bytes,
             "process_metrics": process_metrics,
@@ -600,10 +644,17 @@ class SSDProtector:
         daily_yellow_hit = sample.get("daily_yellow_hit", False)
         daily_red_hit = sample.get("daily_red_hit", False)
         rate_mb_s = sample["effective_rate_mb_s"]
-        rate_high_since = sample["rate_high_since"]
-        rate_high_duration = 0
+        rate_high_since = sample.get("rate_high_since")
+        rate_high_duration = 0.0
         if rate_high_since is not None:
-            rate_high_duration = now - rate_high_since
+            rate_high_duration = max(0.0, now - rate_high_since)
+        red_rate_high_since = sample.get("red_rate_high_since")
+        if red_rate_high_since is not None:
+            red_rate_high_duration = max(0.0, now - red_rate_high_since)
+        elif "red_rate_high_duration" in sample:
+            red_rate_high_duration = max(0.0, float(sample["red_rate_high_duration"]))
+        else:
+            red_rate_high_duration = rate_high_duration
 
         yellow_hit = (
             (rate_mb_s >= yellow["disk_write_mb_s"] and rate_high_duration >= yellow["duration_seconds"]) or
@@ -613,7 +664,7 @@ class SSDProtector:
         )
 
         red_hit = (
-            (rate_mb_s >= red["disk_write_mb_s"] and rate_high_duration >= red["duration_seconds"]) or
+            (rate_mb_s >= red["disk_write_mb_s"] and red_rate_high_duration >= red["duration_seconds"]) or
             (sample["cumulative_120_gb"] >= red["cumulative_gb"]) or
             (sample["swap_gb"] >= red["swap_gb"]) or
             daily_red_hit
@@ -624,6 +675,8 @@ class SSDProtector:
             dangerous_writer_hit = self.has_dangerous_writer(sample)
             if dangerous_writer_hit:
                 red_hit = True
+                sample["rate_red_live"] = True
+                sample["actionable_red"] = True
 
         sample["yellow_hit"] = yellow_hit
         sample["red_hit"] = red_hit
@@ -664,6 +717,10 @@ class SSDProtector:
             self.proc_daily_totals.clear()
             self.proc_last_stats.clear()
             self.kill_history.clear()
+        stale_after = max(
+            float(self.config.get("stale_state_reset_seconds", 60)),
+            get_sample_interval_seconds(self.config) * 3.0
+        )
         processes = list_processes(self.logger)
         active_proc_keys = set()
         metrics = []
@@ -707,7 +764,8 @@ class SSDProtector:
             delta_bytes = max(0, bytes_written - last_bytes)
             if delta_bytes > 0:
                 delta_time = max(0.001, now - last_time)
-                rate_mb_s = (delta_bytes / delta_time) / (1024 * 1024)
+                if delta_time <= stale_after:
+                    rate_mb_s = (delta_bytes / delta_time) / (1024 * 1024)
                 proc_daily_bytes += delta_bytes
                 self.proc_daily_totals[norm_name] = int(self.proc_daily_totals.get(norm_name, 0)) + delta_bytes
 
@@ -864,10 +922,23 @@ class SSDProtector:
             strategy = "highest-memory-swap"
             selected = select_highest_memory_process(metrics, self.config)
         elif not self.state.get("red_initial_writer_killed", False):
-            selected = select_highest_writer_process(metrics, self.config)
+            selected = select_highest_writer_process(metrics, self.config, sample=sample)
             if selected is None:
-                strategy = "highest-memory-fallback"
-                selected = select_highest_memory_process(metrics, self.config)
+                swap_gb = float(sample.get("swap_gb", 0.0))
+                yellow_swap_gb = float(self.config.get("yellow", {}).get("swap_gb", 70))
+                if sample.get("swap_red_live", False) or swap_gb >= yellow_swap_gb:
+                    strategy = "highest-memory-fallback"
+                    selected = select_highest_memory_process(metrics, self.config)
+                elif sample.get("daily_red_live", False):
+                    daily_selected = select_daily_culprit_process(metrics, sample, self.config)
+                    if daily_selected is not None:
+                        strategy = "daily-culprit"
+                        selected = daily_selected
+                if selected is None:
+                    self.logger.warning(
+                        "rate red active but no qualifying writer found; skipping kill"
+                    )
+                    return
         else:
             strategy = "highest-memory"
             selected = select_highest_memory_process(metrics, self.config)
@@ -932,7 +1003,7 @@ class SSDProtector:
             )
 
     def handle_restart_if_needed(self, alert, sample):
-        if alert != "RED" or not sample.get("actionable_red", False):
+        if alert != "RED" or not self.is_enforcement_actionable(sample):
             return
 
         red_since = self.state.get("red_since")
@@ -1052,7 +1123,10 @@ def save_state(path, state):
             pass
     finally:
         if os.path.exists(temp_path):
-            os.unlink(temp_path)
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def get_sample_interval_seconds(config):
@@ -1478,17 +1552,44 @@ def is_kill_candidate(item, config):
     return not is_excluded_system_process(item["name"], config)
 
 
-def rank_highest_writer_candidates(metrics, config):
+def compute_process_group_rates(metrics):
+    group_rates = {}
+    for item in metrics:
+        key = normalize_process_name(item["name"])
+        group_rates[key] = group_rates.get(key, 0.0) + max(0.0, float(item.get("rate_mb_s", 0.0)))
+    return group_rates
+
+
+def rank_highest_writer_candidates(metrics, config, sample=None, enforce_threshold=False):
     candidates = [
         item for item in metrics
-        if is_kill_candidate(item, config) and item["rate_mb_s"] > 0
+        if is_kill_candidate(item, config) and float(item.get("rate_mb_s", 0.0)) > 0
     ]
-    return sorted(candidates, key=lambda item: item["rate_mb_s"], reverse=True)
+    if enforce_threshold:
+        red_config = config.get("red", {})
+        min_rate_mb_s = max(0.0, float(red_config.get("action_min_writer_rate_mb_s", 20)))
+        min_share = max(0.0, float(red_config.get("action_min_writer_share", 0.1)))
+        effective_rate = 0.0
+        if sample is not None:
+            effective_rate = max(0.0, float(sample.get("effective_rate_mb_s", 0.0)))
+        group_rates = compute_process_group_rates(metrics)
+        qualified = []
+        for item in candidates:
+            rate = float(item.get("rate_mb_s", 0.0))
+            if rate < min_rate_mb_s:
+                continue
+            if effective_rate > 0.0 and min_share > 0.0:
+                group_rate = group_rates.get(normalize_process_name(item["name"]), rate)
+                if (max(rate, group_rate) / effective_rate) < min_share:
+                    continue
+            qualified.append(item)
+        candidates = qualified
+    return sorted(candidates, key=lambda item: float(item.get("rate_mb_s", 0.0)), reverse=True)
 
 
 def rank_daily_culprit_candidates(metrics, sample, config):
     daily_config = config.get("daily", {})
-    min_rate_mb_s = float(daily_config.get("action_min_rate_mb_s", 10))
+    min_rate_mb_s = float(daily_config.get("action_min_rate_mb_s", 5))
     min_process_gb = float(daily_config.get("action_min_process_gb", 100))
     min_share = float(daily_config.get("action_min_share", 0.25))
     total_daily_bytes = max(1.0, float(sample.get("daily_written_gb", 0.0)) * 1024 * 1024 * 1024)
@@ -1527,8 +1628,13 @@ def rank_highest_memory_candidates(metrics, config):
     return sorted(candidates, key=lambda item: item["memory_bytes"], reverse=True)
 
 
-def select_highest_writer_process(metrics, config):
-    candidates = rank_highest_writer_candidates(metrics, config)
+def select_highest_writer_process(metrics, config, sample=None):
+    candidates = rank_highest_writer_candidates(
+        metrics,
+        config,
+        sample=sample,
+        enforce_threshold=True
+    )
     return candidates[0] if candidates else None
 
 

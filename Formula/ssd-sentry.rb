@@ -1,8 +1,8 @@
 class SsdSentry < Formula
   desc "SSD Sentry: macOS SSD write protection daemon for runaway disk writers"
   homepage "https://github.com/jackyxwong/SSD-Sentry"
-  url "https://github.com/jackyxwong/SSD-Sentry/releases/download/v1.0.0/ssd-sentry-v1.0.0.tar.gz"
-  sha256 "67f2a6274c9c043b2d3281951dae8385154c86df28ebdbfb7309c50365ad21a7"
+  url "https://github.com/jackyxwong/SSD-Sentry/releases/download/v1.0.1/ssd-sentry-v1.0.1.tar.gz"
+  sha256 "d3487c6d99e8d509ddf0abf746e8000a01a42c8cd442f6d5a12eab573f8748fe"
   license "Apache-2.0"
 
   depends_on "python@3.11"

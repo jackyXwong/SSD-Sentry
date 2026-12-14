@@ -49,10 +49,10 @@ SSD Sentry does not kill on every threshold crossing. It uses staged enforcement
 
 ### Kill order
 
-1. On the first actionable RED sample, SSD Sentry kills the current highest write-rate process.
+1. On the first actionable RED sample, SSD Sentry kills the highest write-rate process that meets `red.action_min_writer_rate_mb_s` and `red.action_min_writer_share` of live writes. If no process qualifies (for example during an unattributed kernel or short-lived burst), it skips killing unless swap pressure is also elevated.
 2. It then waits for the observation window, default `7` seconds.
 3. If RED is still actionable after observation, it switches to memory-ranked cleanup and kills the highest-RAM non-excluded process.
-4. If RED is daily-only, it does not blindly kill every writer. It only acts when a dominant current culprit still exists and meets the configured daily-action thresholds.
+4. If RED is daily-only, it does not blindly kill every writer or escalate to restart. It only acts when a dominant current culprit still exists and meets the configured daily-action thresholds.
 
 ## Safety model
 
@@ -172,15 +172,21 @@ Important defaults:
 - `sample_interval_seconds`: `2`
 - `summary_log_interval_seconds`: `10`
 - `observation_seconds`: `7`
-- `yellow.disk_write_mb_s`: `150`
-- `yellow.cumulative_gb`: `20`
-- `red.disk_write_mb_s`: `150`
-- `red.cumulative_gb`: `40`
+- `yellow.disk_write_mb_s`: `250` (`duration_seconds`: `60`)
+- `yellow.cumulative_gb`: `25`
+- `yellow.swap_gb`: `70`
+- `red.disk_write_mb_s`: `300` (`duration_seconds`: `120`)
+- `red.cumulative_gb`: `45`
+- `red.swap_gb`: `100`
+- `red.action_min_writer_rate_mb_s`: `20`
+- `red.action_min_writer_share`: `0.1`
 - `daily.yellow_gb`: `200`
 - `daily.red_gb`: `300`
-- `daily.action_min_rate_mb_s`: `10`
+- `daily.action_min_rate_mb_s`: `5`
 - `daily.action_min_process_gb`: `100`
 - `daily.action_min_share`: `0.25`
+- `dangerous_kill_on_yellow`: `false`
+- `enable_authrestart`: `false`
 - `post_kill_restart_seconds`: `300`
 - `restart_cooldown_seconds`: `3600`
 

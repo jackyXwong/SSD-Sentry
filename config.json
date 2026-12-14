@@ -7,25 +7,27 @@
   "daily": {
     "yellow_gb": 200,
     "red_gb": 300,
-    "action_min_rate_mb_s": 10,
+    "action_min_rate_mb_s": 5,
     "action_min_process_gb": 100,
     "action_min_share": 0.25
   },
   "yellow": {
-    "disk_write_mb_s": 150,
-    "duration_seconds": 30,
-    "cumulative_gb": 20,
-    "swap_gb": 5
+    "disk_write_mb_s": 250,
+    "duration_seconds": 60,
+    "cumulative_gb": 25,
+    "swap_gb": 70
   },
   "red": {
-    "disk_write_mb_s": 150,
-    "duration_seconds": 60,
-    "cumulative_gb": 40,
-    "swap_gb": 10
+    "disk_write_mb_s": 300,
+    "duration_seconds": 120,
+    "cumulative_gb": 45,
+    "swap_gb": 100,
+    "action_min_writer_rate_mb_s": 20,
+    "action_min_writer_share": 0.1
   },
-  "dangerous_kill_on_yellow": true,
-  "dangerous_min_rate_mb_s": 150,
-  "dangerous_min_duration_seconds": 30,
+  "dangerous_kill_on_yellow": false,
+  "dangerous_min_rate_mb_s": 300,
+  "dangerous_min_duration_seconds": 120,
   "respawn_escalation": {
     "kill_count": 3,
     "window_seconds": 300,
@@ -46,7 +48,7 @@
   "observation_seconds": 7,
   "post_kill_restart_seconds": 300,
   "restart_cooldown_seconds": 3600,
-  "enable_authrestart": true,
+  "enable_authrestart": false,
   "enable_safe_kill": true,
   "kill_timeout_seconds": 10,
   "log_file": "/var/log/ssd-sentry/ssd_sentry_monitor.log",
